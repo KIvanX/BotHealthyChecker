@@ -1,15 +1,11 @@
 import asyncio
-import json
 import os
 
 from aiogram import types
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from telethon import TelegramClient
 
-
-def save_users(new_users: dict):
-    with open('users.json', 'w', encoding='utf-8') as f2:
-        f2.write(json.dumps(new_users, ensure_ascii=False, indent=4))
+from core.storage import save_users
 
 
 def ok_button_keyboard():

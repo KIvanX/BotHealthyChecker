@@ -3,6 +3,7 @@ import html
 import logging
 import os
 from datetime import datetime
+from uuid import uuid4
 
 from aiogram import types, F
 from aiogram.filters import Command
@@ -12,13 +13,14 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.checker import checker
 from core.config import bot, dp, tg_client, BotStates, users
+from core.http_probe import parse_site_url, ping_site
 from core.tg_client import get_bot, ping_bot
 from core.utils import ok_button_keyboard, save_users, delete_message
 
 
 @dp.startup()
 async def on_start():
-    await bot.set_my_commands([types.BotCommand(command='start', description='Старт')])
+    await bot.set_my_commands([types.BotCommand(command='start', description='Мониторинг ботов и сайтов')])
     asyncio.create_task(checker())
 
 
@@ -51,15 +53,23 @@ async def start(data, state: FSMContext):
 
     for user_bot in users[str(message.chat.id)]['bots']:
         keyboard.add(types.InlineKeyboardButton(text=user_bot["name"], callback_data=f'bot_{user_bot["username"]}'))
+    for site in users[str(message.chat.id)].get('sites', []):
+        label = site['url'].split('://', 1)[1]
+        if len(label) > 40:
+            label = label[:39] + '…'
+        keyboard.add(types.InlineKeyboardButton(text=f'🌐 {label}', callback_data=f'site_{site["id"]}'))
 
     keyboard.adjust(2)
-    keyboard.row(types.InlineKeyboardButton(text='➕ Добавить бота', callback_data='add_bot'))
+    keyboard.row(
+        types.InlineKeyboardButton(text='➕ Добавить бота', callback_data='add_bot'),
+        types.InlineKeyboardButton(text='➕ Добавить сайт', callback_data='add_site'),
+    )
 
     send_message = message.edit_text if isinstance(data, types.CallbackQuery) else message.answer
     await send_message('<tg-emoji emoji-id="5359582963036069675">👀</tg-emoji> '
-                       '<b>Привет!</b> Я помогу тебе следить за состоянием любого <i>telegram</i> бота.\n\n'
-                       'Добавь в список ботов, за работой которых нужно следить. '
-                       'В случае если бот перестанет отвечать, я отправлю тебе уведомление.',
+                       '<b>Привет!</b> Я слежу за Telegram-ботами и сайтами.\n\n'
+                       'Добавь бота по имени пользователя или сайт по ссылке. '
+                       'Если он не ответит на две проверки подряд, я пришлю уведомление.',
                        reply_markup=keyboard.as_markup())
 
 
@@ -73,7 +83,7 @@ async def add_bot(call: types.CallbackQuery, state: FSMContext):
                                  reply_markup=keyboard.as_markup())
 
 
-@dp.message(F.text[0] != '/', BotStates.bot_username)
+@dp.message(F.text, ~F.text.startswith('/'), BotStates.bot_username)
 async def save_new_bot(message: types.Message, state: FSMContext):
     username = message.text.replace('@', '').replace('https://t.me/', '')
     old = next((b for b in users[str(message.chat.id)]['bots'] if b['username'] == username), None)
@@ -85,7 +95,7 @@ async def save_new_bot(message: types.Message, state: FSMContext):
     bot_info = await get_bot(username)
     if bot_info is None:
         await message.delete()
-        await message.answer(f'🤷 Бот <b>{username}</b> не найден, '
+        await message.answer(f'🤷 Бот <b>{html.escape(username)}</b> не найден, '
                              f'проверь <code>username</code> и попробуй снова',
                              reply_markup=ok_button_keyboard())
         return 0
@@ -109,104 +119,168 @@ async def save_new_bot(message: types.Message, state: FSMContext):
     await start(message, state)
 
 
-@dp.callback_query(F.data.startswith('bot_'))
-async def bot_menu(data, state: FSMContext):
-    message: types.Message = data.message if isinstance(data, types.CallbackQuery) else data
-    state_data = await state.get_data()
-    if isinstance(data, types.CallbackQuery) and data.data.startswith('bot_'):
-        user_bot = next((b for b in users[str(message.chat.id)]['bots'] if b['username'] == data.data[4:]), None)
-    else:
-        user_bot = next((b for i, b in enumerate(users[str(message.chat.id)]['bots'])
-                         if b['username'] == state_data['username']), None)
-
-    status_text = '💤 Остановить отслеживание' if user_bot['status'] == 'start' else '🆙 Запустить отслеживание'
+@dp.callback_query(F.data == 'add_site')
+async def add_site(call: types.CallbackQuery, state: FSMContext):
+    await state.set_state(BotStates.site_url)
     keyboard = InlineKeyboardBuilder()
-    keyboard.add(types.InlineKeyboardButton(text=status_text, callback_data='switch_status_bot'))
-    keyboard.add(types.InlineKeyboardButton(text='🔁 Изменить период опроса', callback_data='update_period'))
-    keyboard.add(types.InlineKeyboardButton(text='🗑 Удалить', callback_data='delete_bot_confirm'))
-    keyboard.add(types.InlineKeyboardButton(text='🏠 Назад', callback_data='start'))
+    keyboard.button(text='🏠 Назад', callback_data='start')
+    await call.message.edit_text('✏️ Отправь полную ссылку на сайт или страницу проверки с <code>https://</code> '
+                                 'или <code>http://</code>.',
+                                 reply_markup=keyboard.as_markup())
+    await call.answer()
+
+
+@dp.message(F.text, ~F.text.startswith('/'), BotStates.site_url)
+async def save_new_site(message: types.Message, state: FSMContext):
+    try:
+        url = str(parse_site_url(message.text))
+    except ValueError:
+        await message.answer('⚠️ Отправь корректную ссылку на публичный сайт с <code>https://</code> '
+                             'или <code>http://</code>.', reply_markup=ok_button_keyboard())
+        return
+
+    sites = users[str(message.chat.id)].setdefault('sites', [])
+    if any(site['url'] == url for site in sites):
+        await message.answer('❕ Этот сайт уже добавлен', reply_markup=ok_button_keyboard())
+        return
+
+    sites.append({'id': uuid4().hex, 'url': url, 'status': 'start', 'period': 10})
+    try:
+        save_users(users)
+    except OSError:
+        sites.pop()
+        raise
+    await start(message, state)
+
+
+def find_target(chat_id, ref):
+    prefix, _, key = ref.partition('_')
+    if prefix not in ('bot', 'site'):
+        return [], None
+    kind, field = ('sites', 'id') if prefix == 'site' else ('bots', 'username')
+    targets = users.get(str(chat_id), {}).get(kind, [])
+    return targets, next((target for target in targets if target[field] == key), None)
+
+
+def target_label(target):
+    if 'url' in target:
+        return f'🌐 Сайт <code>{html.escape(target["url"])}</code>'
+    return f'🤖 Бот <b>{html.escape(target["name"])}</b> (@{html.escape(target["username"])})'
+
+
+async def render_target(chat_id, message_id, ref, target):
+    if 'url' in target:
+        answer = await ping_site(target['url'])
+    else:
+        answer = await ping_bot(target['username'], timeout=3)
+
+    active = target['status'] == 'start'
+    status_text = '💤 Остановить отслеживание' if active else '🆙 Запустить отслеживание'
+    keyboard = InlineKeyboardBuilder()
+    keyboard.button(text=status_text, callback_data=f'toggle:{ref}')
+    keyboard.button(text='🔁 Изменить период проверок', callback_data=f'period:{ref}')
+    keyboard.button(text='🗑 Удалить', callback_data=f'confirm:{ref}')
+    keyboard.button(text='🏠 Назад', callback_data='start')
     keyboard.adjust(1, 1, 2)
 
-    answer = await ping_bot(user_bot['username'], timeout=3)
-    text = (f'🤖 Бот <b>{user_bot['name']}</b>\n\n'
-            f'Чат: @{user_bot["username"]}\n'
-            f'Отслеживание работы: <b>{"🆙 Запущено" if user_bot["status"] == "start" else "💤 Остановлено"}</b>\n'
-            f'Период опроса: <b>{user_bot["period"]} мин</b>\n'
-            f'Состояние: <b>{"🟢 Работает" if answer["status"] == 'ok' else "🔴 Не отвечает"}</b>\n')
-
+    text = (f'{target_label(target)}\n\n'
+            f'Отслеживание <b>{"🆙 Запущено" if active else "💤 Остановлено"}</b>\n'
+            f'Период проверок <b>{target["period"]} мин</b>\n')
     if answer['status'] == 'ok':
-        response_text = answer["response_text"][:50] + '...' if len(answer["response_text"]) > 50 else answer["response_text"]
-        text += (f'Ожидание ответа: <b>{answer["response_time"]}</b> сек\n\n'
-                 f'Ответ на команду <code>start</code>:\n{response_text}\n')
+        http_status = answer.get('http_status')
+        icon = '⚠️' if http_status is not None and http_status >= 400 else '🟢'
+        text += f'{icon} Получен ответ за <b>{answer["response_time"]} сек</b>\n'
+        if http_status is not None:
+            text += f'Код HTTP <b>{http_status}</b>'
+        else:
+            response_text = answer['response_text']
+            if len(response_text) > 50:
+                response_text = response_text[:50] + '…'
+            text += f'\nОтвет на <code>/start</code>\n{html.escape(response_text)}'
+    elif answer['status'] == 'timeout':
+        text += '🔴 Не отвечает (таймаут)'
+    else:
+        text += '⚠️ Не удалось выполнить проверку'
 
-    await state.update_data(username=user_bot['username'])
-    await bot.edit_message_text(text, chat_id=message.chat.id,
-                                message_id=state_data.get('message_id', message.message_id),
-                                reply_markup=keyboard.as_markup())
+    await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=keyboard.as_markup())
 
 
-@dp.callback_query(F.data == 'delete_bot_confirm')
-async def delete_bot_confirm(call: types.CallbackQuery, state: FSMContext):
-    state_data = await state.get_data()
+@dp.callback_query(F.data.startswith(('bot_', 'site_')))
+async def target_menu(call: types.CallbackQuery, state: FSMContext):
+    _, target = find_target(call.message.chat.id, call.data)
+    if target is None:
+        return await call.answer('Эта запись уже удалена')
+    await state.clear()
+    await call.answer()
+    await render_target(call.message.chat.id, call.message.message_id, call.data, target)
+
+
+@dp.callback_query(F.data.startswith(('toggle:', 'period:', 'confirm:', 'remove:')))
+async def target_action(call: types.CallbackQuery, state: FSMContext):
+    action, _, ref = call.data.partition(':')
+    chat_id = call.message.chat.id
+    await state.clear()
+    targets, target = find_target(chat_id, ref)
+    if target is None:
+        return await call.answer('Эта запись уже удалена')
+
+    if action == 'toggle':
+        status = 'stop' if target['status'] == 'start' else 'start'
+        update_target(target, 'status', status)
+        await call.answer('✅ Готово')
+        return await render_target(chat_id, call.message.message_id, ref, target)
+    if action == 'remove':
+        index = targets.index(target)
+        targets.pop(index)
+        try:
+            save_users(users)
+        except OSError:
+            targets.insert(index, target)
+            raise
+        await call.answer('🗑 Запись удалена')
+        return await start(call, state)
 
     keyboard = InlineKeyboardBuilder()
-    keyboard.row(types.InlineKeyboardButton(text='✅ Подтвердить', callback_data='delete_bot'))
-    keyboard.row(types.InlineKeyboardButton(text='🏠 Назад', callback_data='bot_' + state_data['username']))
-
-    await call.message.edit_text(f'❕ Подтверди удаление бота @{state_data['username']} из отслеживаемых',
-                                 reply_markup=keyboard.as_markup())
-
-
-@dp.callback_query(F.data == 'update_period')
-async def update_period(call: types.CallbackQuery, state: FSMContext):
-    state_data = await state.get_data()
-
-    await state.set_state(BotStates.bot_period)
-    await state.update_data(message_id=call.message.message_id)
-
-    keyboard = InlineKeyboardBuilder()
-    keyboard.row(types.InlineKeyboardButton(text='🏠 Назад', callback_data='bot_' + state_data['username']))
-
-    await call.message.edit_text('✏️ Введи новый период опроса бота минутах', reply_markup=keyboard.as_markup())
+    if action == 'confirm':
+        keyboard.button(text='✅ Подтвердить', callback_data=f'remove:{ref}')
+        text = f'{target_label(target)}\n\n❕ Удалить из отслеживаемых?'
+    else:
+        await state.set_state(BotStates.target_period)
+        await state.update_data(ref=ref, message_id=call.message.message_id)
+        text = '✏️ Введи новый период проверок в минутах целым числом.'
+    keyboard.button(text='🏠 Назад', callback_data=ref)
+    keyboard.adjust(1)
+    await call.message.edit_text(text, reply_markup=keyboard.as_markup())
+    await call.answer()
 
 
-@dp.message(F.text[0] != '/', BotStates.bot_period)
+def update_target(target, field, value):
+    previous = target[field]
+    target[field] = value
+    try:
+        save_users(users)
+    except OSError:
+        target[field] = previous
+        raise
+
+
+@dp.message(F.text, ~F.text.startswith('/'), BotStates.target_period)
 async def save_period(message: types.Message, state: FSMContext):
     state_data = await state.get_data()
     await delete_message(message)
-    if not message.text.isdigit():
-        return await message.answer('⚠️ Период задается одним целым числом', reply_markup=ok_button_keyboard())
+    value = message.text.strip()
+    if not value.isdecimal() or len(value) > 10 or int(value) < 1:
+        return await message.answer('⚠️ Введи целое число минут больше нуля (до 10 цифр).',
+                                    reply_markup=ok_button_keyboard())
 
-    user_bot = next((b for i, b in enumerate(users[str(message.chat.id)]['bots'])
-                     if b['username'] == state_data['username']), None)
-    user_bot['period'] = int(message.text)
-    save_users(users)
-
-    await bot_menu(message, state)
-
-
-@dp.callback_query(F.data == 'delete_bot')
-async def delete_bot(call: types.CallbackQuery, state: FSMContext):
-    state_data = await state.get_data()
-    bot_index = next((i for i, b in enumerate(users[str(call.message.chat.id)]['bots'])
-                      if b['username'] == state_data['username']), None)
-    users[str(call.message.chat.id)]['bots'].pop(bot_index)
-    save_users(users)
-
-    await call.answer('🗑 Бот удален')
-    await start(call, state)
-
-
-@dp.callback_query(F.data == 'switch_status_bot')
-async def switch_status_bot(call: types.CallbackQuery, state: FSMContext):
-    state_data = await state.get_data()
-    user_bot = next((b for i, b in enumerate(users[str(call.message.chat.id)]['bots'])
-                      if b['username'] == state_data['username']), None)
-    user_bot['status'] = 'stop' if user_bot['status'] == 'start' else 'start'
-    save_users(users)
-
-    await call.answer('✅ Готово')
-    await bot_menu(call, state)
+    ref = state_data.get('ref', '')
+    _, target = find_target(message.chat.id, ref)
+    if target is None:
+        await state.clear()
+        return await message.answer('Эта запись уже удалена')
+    update_target(target, 'period', int(value))
+    await state.clear()
+    await render_target(message.chat.id, state_data['message_id'], ref, target)
 
 
 @dp.message(F.entities)

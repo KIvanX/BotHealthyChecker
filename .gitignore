@@ -3,3 +3,6 @@
 .env
 users.json
 tg_session.session
+users.json.*
+__pycache__/
+logs.log*

@@ -1,5 +1,5 @@
-import json
 import logging
+from logging.handlers import RotatingFileHandler
 import sys
 import os
 
@@ -10,10 +10,13 @@ from aiogram.enums import ParseMode
 from telethon import TelegramClient
 from aiogram.fsm.state import StatesGroup, State
 
+from core.storage import load_users
+
 
 class BotStates(StatesGroup):
     bot_username = State()
-    bot_period = State()
+    site_url = State()
+    target_period = State()
 
 
 dotenv.load_dotenv()
@@ -28,17 +31,15 @@ tg_client = TelegramClient(session='tg_session',
                            lang_code="en",
                            system_lang_code="en-US")
 
-with open('users.json', 'r', encoding='utf-8') as f1:
-    users = json.load(f1)
-
-
 logging.root.handlers.clear()
 logging.basicConfig(
     level=logging.WARNING,
     format="%(asctime)s %(levelname)s %(message)s\n" + '_' * 100,
     handlers=[
-        logging.FileHandler("logs.log", mode="a", encoding="utf-8"),
+        RotatingFileHandler("logs.log", maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"),
         logging.StreamHandler(sys.stdout)
     ]
 )
+
+users = load_users()
 
